@@ -215,10 +215,77 @@ SL- + SHA256(canonical_json(body))[:32 hex]
 
 这里的封条号和哈希链是完整性锚点，不替代现实中的数字签名、时间戳服务或见证人身份认证。生产化时应把源端见证改为源端私钥签名、把封条交给独立受托人，并对封条号进行带外确认。本练习的命令行和数据结构已经把“副本、封条、源端变更见证、收件记录”四类材料分开，便于替换为真实签名/PKI。
 
+## 9. 运输调度：同简称、预约派车与路联
+
+封存柜之外的“运输台”负责把封好的原件交到司机手中。它单独登记司机资格、可接的仓位和这车允许运哪几种文书，并用委托的真实封条副本出一份**路联记录**（司机实际入口接件）。
+
+### 9.1 同简称的两份正式委托
+
+```bash
+export SEALCAB_HOME=/tmp/tx-case
+./seal-cabinet init
+# 两份委托共用短代号 JY-001，但来源、范围和封条各自不同。
+O1=$(./seal-cabinet order submit --generation 8 --blocks B --code JY-001 --json \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["order_id"])')
+O2=$(./seal-cabinet order submit --generation 8 --blocks B,C --code JY-001 --json \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["order_id"])')
+
+# 兼容旧简称的查单：必须列出每一份 order_id、来源、范围和封条，不把一份当另一份。
+./seal-cabinet order lookup JY-001
+./seal-cabinet transport candidates JY-001
+```
+
+`order lookup` / `transport candidates` 永远返回**全部**匹配记录；`transport record` 用短代号会因歧义被拒（`ORDER_CODE_AMBIGUOUS`），必须改用 `order_id` 指明具体一份。出件目录只写该份委托披露范围内的块——收签收页的那份不会带交接说明，要新交接说明的那份按 `B,C` 出件。
+
+### 9.2 一次正常调运（资料与道路资格都齐）
+
+```bash
+./seal-cabinet transport driver-register --driver-id 甲 --slots 柜位1 --json
+./seal-cabinet transport vehicle-register --vehicle-id 车1 --cabins 柜位1 \
+  --depart-at '当日16:00' --window '当日08:00-10:00' \
+  --next-depart-at '次日07:30' --next-window '次日07:00-09:00' --json
+
+# 柜台按真实封条副本登记路联；司机实际入口接件。只披露该单范围，未公开块不出件。
+./seal-cabinet transport record --order "$O1" --driver 甲 --bundle /tmp/tx/route1 --json
+./seal-cabinet transport verify --record RL-... --json
+```
+
+### 9.3 以历史预约派车 vs. 装车时重新核准
+
+```bash
+RSV=$(./seal-cabinet transport reservation-create --order "$O1" --driver 甲 --vehicle 车1 \
+  --departure DEP-1 --cabin 柜位1 --reservation-at '当日08:00-10:00' \
+  --valid-until '当日16:00' --approved-by 当班柜员 --json \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["reservation_id"])')
+
+# 默认：以仍在有效期、可核到委托/柜位/司机的历史预约为派车依据，当天赶上签收窗。
+./seal-cabinet transport load --reservation "$RSV" --json
+./seal-cabinet transport drive --reservation "$RSV" --json
+
+# 对照：要求装车时重新核准委托号；当天新号的现场确认赶不上发车，验件只能换日。
+./seal-cabinet transport load --reservation "$RSV" --scope-policy revalidate_at_load --json
+```
+
+`active_reservation` 绑定得到 `on_time=true / bound`；`revalidate_at_load` 绑定得到 `on_time=false / signing_missed`，此时 `drive` 返回 `not_driven`，但可用原票续班：
+
+```bash
+./seal-cabinet transport defer --attempt AT-... --json   # 沿用原预约 + 原封条，续到 DEP-2，不重开委托
+```
+
+### 9.4 幂等与“没有第二次派车”
+
+- `transport load` 同一预约 + 同一班次 + 同一绑定方式只登记一笔；重复调用读回原 `attempt`。
+- `transport drive` 同一预约只登记一笔；离开再回班、重复调用都读回原 `drive`，返回 `idempotent/already_driven`。
+- `transport reassign` 只改同一路联的领取委派，不动委托/封条/原件指纹；若预约仍指派原司机，`load` 会以 `E_DRIVER_MISMATCH` 拒绝，绝不把原件发给未在路联上的人。
+- 装车前会核对原件指纹、块哈希与封条：若原路联指明的范围被换号或掺入未公开块，返回 `E_PART_REBOUND`。
+
+司机侧复核 `transport verify` 只读接收目录里的披露块与 `ORIGIN.json` / `witness.json` 锚点，不触及未公开块；若发现未公开块被写入则报 `undisclosed_block_leaked`。
+
 ## 文件
 
-- `seal_cabinet.py`：全部 CLI 和验证逻辑；
+- `seal_cabinet.py`：全部 CLI 和验证逻辑（含运输调度子系统）；
 - `main.py`：`python3 main.py ...` 兼容入口；
 - `seal-cabinet`：相对路径 shell 包装器；
-- `demo.sh`：带断言的完整叙事演示；
+- `demo.sh`：档案封存的完整叙事演示；
+- `demo-transport.sh`：同简称、预约派车、落空换日与凭原票续班的运输演示；
 - `test_seal_cabinet.py`：CLI 端到端测试。

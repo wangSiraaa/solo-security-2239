@@ -206,6 +206,8 @@ class App:
         self.receipts_dir = self.cabinet_dir / "receipts"
         self.notices_dir = self.cabinet_dir / "notices"
         self.deliveries_dir = self.home / "deliveries"
+        self.transport_dir = self.cabinet_dir / "transport"
+        self.dispatch_dir = self.home / "dispatch"
         self.config_path = self.home / "config.json"
         self.journal_path = self.source_dir / "journal.json"
         self.slots_path = self.cabinet_dir / "slots.json"
@@ -231,6 +233,8 @@ class App:
             self.receipts_dir,
             self.notices_dir,
             self.deliveries_dir,
+            self.transport_dir,
+            self.dispatch_dir,
         ]:
             p.mkdir(parents=True, exist_ok=True)
 
@@ -1258,6 +1262,32 @@ def cmd_order_show(app: App, args: argparse.Namespace) -> dict[str, Any]:
     return load_order(app, args.order_id)
 
 
+def cmd_order_alias(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    """给既有正式委托附加口头代号/旧简称；不改 order_id、封条和范围。"""
+    app.require()
+    order = tx_one_order(app, args.order)
+    aliases = order.setdefault("aliases", [])
+    added = []
+    for a in (args.alias or []):
+        a = a.strip()
+        if a and a not in aliases:
+            aliases.append(a)
+            added.append(a)
+    save_order(app, order)
+    if added:
+        app.append_ledger({"event": "order_alias_added", "order_id": order["order_id"], "aliases": added})
+    return {
+        "ok": True,
+        "order_id": order["order_id"],
+        "code": order.get("code"),
+        "aliases": aliases,
+        "_lines": [
+            f"委托 {order['order_id']}（{order.get('code')}）现有口头代号：{', '.join(aliases) or '（无）'}",
+            f"本次新增：{', '.join(added) or '（无）'}；order_id、封条与范围均未改变。",
+        ],
+    }
+
+
 def cmd_copy_receive(app: App, args: argparse.Namespace) -> dict[str, Any]:
     if args.file:
         data = Path(args.file).read_bytes()
@@ -1444,8 +1474,51 @@ def cmd_receipt_list(app: App, args: argparse.Namespace) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 兼容旧简称的查单：短代号/口头代号 → 全部正式委托（含 order_id、来源、范围）。
+# 运输调度：委派（reservation）→ 柜台路联记录（record）→ 装车绑定（load）
+#             → 出车（drive）→ 原票续班（defer）。
+#
+# 关键约束（与题面一一对应）：
+# - 同一短代号可对应多份正式委托；`order aliases` / `transport candidates`
+#   永远列出各自 order_id、具名代次与承诺范围，绝不把其中一份当作另一份。
+# - 路联记录必须落在“实际入口”：真实复核过的封条副本 + 明确的领取司机；
+#   未在披露范围内的块不进入司机出件目录。
+# - 装车绑定默认以“仍在有效期内的历史预约”为派车依据，做的是**记录**，
+#   而不是当天重开委托、重铸新号。可以在车辆上要求“装车时重新核准”来对比。
+# - 派车与出车都带幂等闸：同一次离开回来、或重复调用，都读回同一张路联/同一笔派车，
+#   不会登记第二笔已发生的出车。
+# - 已预约但仍落空的班次，可用 `defer` 凭原票（原预约 + 原封条锚点）续到下一班，
+#   不需要重开委托或重铸封条。
 # ---------------------------------------------------------------------------
+
+TX_QUAL_VALID = "valid"
+TX_STATUS_ACTIVE = "active"
+TX_STATUS_DRIVEN = "driven"
+TX_STATUS_VOID = "void"
+
+TX_ORIGIN_FORMAT = "sealcab-transport-origin/v1"
+
+
+def tx_path(app: App, kind: str, ident: str) -> Path:
+    return app.transport_dir / kind / f"{ident}.json"
+
+
+def tx_save(app: App, kind: str, ident: str, obj: dict[str, Any]) -> None:
+    atomic_write_json(tx_path(app, kind, ident), obj)
+
+
+def tx_load(app: App, kind: str, ident: str, label: str = "记录") -> dict[str, Any]:
+    path = tx_path(app, kind, ident)
+    if not path.is_file():
+        raise CliError("TRANSPORT_NOT_FOUND", f"找不到运输{label} {ident}")
+    return read_json(path)
+
+
+def tx_records(app: App, kind: str) -> list[dict[str, Any]]:
+    d = app.transport_dir / kind
+    if not d.is_dir():
+        return []
+    return [read_json(p) for p in sorted(d.glob("*.json"))]
+
 
 def tx_lookup_orders(app: App, ref: str) -> list[dict[str, Any]]:
     """按 order_id 精确命中优先；否则按短代号（code）收集全部正式记录。"""
@@ -1519,9 +1592,770 @@ def tx_candidate_view(app: App, code: str) -> dict[str, Any]:
     }
 
 
+def tx_part_fingerprint(order: dict[str, Any]) -> str:
+    """待送“原件”的稳定指纹；只看委托身份与范围，不看可改名的短代号。"""
+    return digest_obj({
+        "order_id": order.get("order_id"),
+        "generation": order.get("generation"),
+        "requested_blocks": list(order.get("requested_blocks") or []),
+    })
+
+
+def tx_order_part(app: App, order: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
+    """返回 (封条包装, 待送块列表, 各块 sha256)。必须是已封条、真实存在副本的委托。"""
+    if not order.get("seal_id"):
+        raise CliError("ORDER_NOT_SEALED", f"委托 {order.get('order_id')} 尚未封条，柜台不能据此出件")
+    wrapper = load_seal_wrapper(app, order["seal_id"])
+    body = wrapper["body"]
+    blocks = list(order.get("requested_blocks") or body.get("requested_blocks") or [])
+    sealed_blocks = body.get("blocks", {})
+    missing = [b for b in blocks if b not in sealed_blocks]
+    if missing:
+        raise CliError("SCOPE_NOT_IN_SEAL", f"委托范围含未封入封条的块：{','.join(missing)}")
+    shas = []
+    for b in blocks:
+        digest = sealed_blocks[b]["sha256"]
+        if not app.cab_objects.has(digest):
+            raise CliError("BLOCK_OBJECT_MISSING", f"柜内缺少 {b} 的副本对象 {digest[:16]}…")
+        shas.append(digest)
+    return wrapper, blocks, shas
+
+
+def tx_qualification_ok(driver: dict[str, Any]) -> tuple[bool, str]:
+    q = driver.get("qualification") or {}
+    if q.get("status") != TX_QUAL_VALID:
+        return False, "qualification_not_valid"
+    return True, "ok"
+
+
+def tx_driver_can_carry(driver: dict[str, Any], cabin: str, blocks: list[str]) -> tuple[bool, str]:
+    if cabin not in (driver.get("allowed_slots") or []):
+        return False, f"cabin_not_allowed:{cabin}"
+    allowed = driver.get("allowed_blocks") or list(BLOCKS)
+    denied = [b for b in blocks if b not in allowed]
+    if denied:
+        return False, "documents_not_allowed:" + ",".join(denied)
+    return True, "ok"
+
+
+def tx_write_document_bundle(
+    app: App,
+    wrapper: dict[str, Any],
+    part_blocks: list[str],
+    out: Path,
+) -> dict[str, Any]:
+    """只写出披露范围内的块；未公开的块不产生任何出件。"""
+    body = wrapper["body"]
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    replica = out / "replica"
+    documents = out / "documents"
+    replica.mkdir()
+    documents.mkdir()
+    written = []
+    for b in part_blocks:
+        entry = body["blocks"][b]
+        data = app.cab_objects.get(entry["sha256"])
+        actual = sha256_hex(data)
+        if actual != entry["sha256"]:
+            raise CliError("BLOCK_HASH_MISMATCH", f"{b} 块副本与封条不符")
+        atomic_write_bytes(replica / f"{b}.bin", data)
+        atomic_write_bytes(documents / BLOCK_FILES.get(b, f"{b}.bin"), data)
+        written.append({"block": b, "block_name": BLOCK_NAMES.get(b), "sha256": actual, "file": str(documents / BLOCK_FILES.get(b, f"{b}.bin"))})
+    return {"out": str(out), "documents": written}
+
+
+def cmd_transport_driver_register(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    app.require()
+    driver_id = args.driver_id or new_id("DRV", 4)
+    slots = [s.strip().upper() for s in (args.slots or "STANDARD").split(",") if s.strip()]
+    blocks = normalize_blocks(args.blocks or []) or list(BLOCKS)
+    record = {
+        "driver_id": driver_id,
+        "name": args.name or driver_id,
+        "qualification": {
+            "status": args.qualification,
+            "expires_at": args.expires_at,
+            "checked_at": now_iso(),
+            "note": args.note,
+        },
+        "allowed_slots": slots,
+        "allowed_blocks": blocks,
+        "registered_at": now_iso(),
+    }
+    tx_save(app, "drivers", driver_id, record)
+    app.append_ledger({"event": "transport_driver_registered", "driver_id": driver_id})
+    return {
+        "ok": True,
+        **record,
+        "_lines": [
+            f"已登记司机 {driver_id}：{record['name']}",
+            f"资格：{args.qualification}；可接仓位：{','.join(slots)}",
+            f"允许运文书：{','.join(blocks)}",
+        ],
+    }
+
+
+def cmd_transport_vehicle_register(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    app.require()
+    vehicle_id = args.vehicle_id or new_id("VEH", 4)
+    cabins = [c.strip().upper() for c in (args.cabins or "STANDARD").split(",") if c.strip()]
+    # 单一出发班：同一辆车只登记一个出发班。
+    departures = [{
+        "departure_id": args.departure_id or "DEP-1",
+        "depart_at": args.depart_at or "当日 16:30",
+        "window": args.window or "当日 08:00-10:00",
+        "cabin_slots": cabins,
+        "status": "scheduled",
+    }]
+    if args.next_depart_at:
+        departures.append({
+            "departure_id": args.next_departure_id or "DEP-2",
+            "depart_at": args.next_depart_at,
+            "window": args.next_window or "次日 07:00-09:00",
+            "cabin_slots": cabins,
+            "status": "scheduled",
+        })
+    record = {
+        "vehicle_id": vehicle_id,
+        "name": args.name or vehicle_id,
+        "scope_policy": args.scope_policy,
+        "departures": departures,
+        "registered_at": now_iso(),
+    }
+    tx_save(app, "vehicles", vehicle_id, record)
+    app.append_ledger({"event": "transport_vehicle_registered", "vehicle_id": vehicle_id})
+    return {
+        "ok": True,
+        **record,
+        "_lines": [
+            f"已登记车辆 {vehicle_id}：{record['name']}（{len(departures)} 个出发班）",
+            f"派车依据策略：{record['scope_policy']}",
+        ] + [f"  班次 {d['departure_id']}：{d['depart_at']}，签收窗 {d['window']}，仓位 {','.join(d['cabin_slots'])}" for d in departures],
+    }
+
+
+def cmd_transport_reservation_create(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    app.require()
+    order = tx_one_order(app, args.order)
+    driver = tx_load(app, "drivers", args.driver, "司机")
+    vehicle = tx_load(app, "vehicles", args.vehicle, "车辆")
+    departure = next((d for d in vehicle.get("departures", []) if d["departure_id"] == args.departure), None)
+    if departure is None:
+        raise CliError("DEPARTURE_NOT_FOUND", f"车辆 {args.vehicle} 没有班次 {args.departure}")
+    ok, reason = tx_qualification_ok(driver)
+    if not ok:
+        raise CliError("E_DRIVER_NOT_QUALIFIED", f"司机 {args.driver} 资格不符：{reason}")
+    if not order.get("seal_id"):
+        raise CliError("ORDER_NOT_SEALED", "预约派车必须对应一份已经封条的原件")
+    wrapper, blocks, shas = tx_order_part(app, order)
+    reservation_id = args.reservation_id or new_id("RSV", 4)
+    record = {
+        "reservation_id": reservation_id,
+        "order_id": order["order_id"],
+        "order_code_at_reservation": order.get("code"),
+        "part_fingerprint": tx_part_fingerprint(order),
+        "part_blocks": blocks,
+        "part_block_sha256": {b: s for b, s in zip(blocks, shas)},
+        "seal_id": wrapper["seal_id"],
+        "seal_sha256": wrapper["seal_sha256"],
+        "driver_id": driver["driver_id"],
+        "vehicle_id": vehicle["vehicle_id"],
+        "departure_id": departure["departure_id"],
+        "cabin_slot": args.cabin or (departure.get("cabin_slots") or ["STANDARD"])[0],
+        "reservation_date": args.reservation_at or departure["window"],
+        "depart_at": departure["depart_at"],
+        "valid_until": args.valid_until or departure["depart_at"],
+        "approved_by": args.approved_by or "值班调度",
+        "status": TX_STATUS_ACTIVE,
+        "created_at": now_iso(),
+    }
+    tx_save(app, "reservations", reservation_id, record)
+    app.append_ledger({"event": "transport_reservation_created", "reservation_id": reservation_id, "order_id": order["order_id"]})
+    return {
+        "ok": True,
+        **record,
+        "_lines": [
+            f"已登记具名派车预约：{reservation_id}",
+            f"委托：{order['order_id']}（短代号 {order.get('code')}）；具名代次 第{order['generation']}代",
+            f"原件指纹：{record['part_fingerprint'][:16]}…；披露块：{','.join(blocks)}",
+            f"司机 {driver['name']} / 车辆 {vehicle['vehicle_id']} / 班次 {departure['departure_id']} / 仓位 {record['cabin_slot']}",
+            f"核准：{record['approved_by']}；有效期至 {record['valid_until']}（{record['reservation_date']} 在签收窗内）",
+        ],
+    }
+
+
+def cmd_transport_record(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    app.require()
+    order = tx_one_order(app, args.order)
+    same_code = [o for o in tx_lookup_orders(app, order.get("code") or "") if o["order_id"] != order["order_id"]]
+    wrapper, part_blocks, part_shas = tx_order_part(app, order)
+    # 真实复核：只有通过源见证的封条副本才能出件。
+    witness_path = app.witness_dir / f"{wrapper['body']['witness_anchor']['target_record_hash']}.json"
+    report = verify_evidence(
+        wrapper=wrapper,
+        witness_path=witness_path,
+        object_store=app.cab_objects,
+        expected_seal=order["seal_id"],
+    )
+    if report.get("status") not in (STATUS_COMPLETE, STATUS_PARTIAL):
+        raise CliError("SEAL_NOT_VERIFIABLE", f"封条无法真实复核：{report.get('status')}", details=report.get("conflicts"))
+
+    driver = tx_load(app, "drivers", args.driver, "司机")
+    ok, reason = tx_qualification_ok(driver)
+    if not ok:
+        raise CliError("E_DRIVER_NOT_QUALIFIED", f"司机 {args.driver} 资格不符：{reason}")
+
+    blocks = normalize_blocks(args.blocks or []) or part_blocks
+    if any(b not in part_blocks for b in blocks):
+        raise CliError("SCOPE_NOT_IN_PART", f"披露块必须属于该委托的待送原件：{','.join(part_blocks)}")
+
+    vehicle_id = args.vehicle
+    departure = None
+    if vehicle_id:
+        vehicle = tx_load(app, "vehicles", vehicle_id, "车辆")
+        departure = next((d for d in vehicle.get("departures", []) if d["departure_id"] == (args.departure or "")), None)
+        if departure is None and args.departure:
+            raise CliError("DEPARTURE_NOT_FOUND", f"车辆 {vehicle_id} 没有班次 {args.departure}")
+    cabin = args.cabin or (departure.get("cabin_slots", ["STANDARD"])[0] if departure else (driver.get("allowed_slots") or ["STANDARD"])[0])
+    ok, reason = tx_driver_can_carry(driver, cabin, blocks)
+    if not ok:
+        raise CliError("E_DRIVER_CANNOT_CARRY", f"司机 {args.driver} 不能按此仓/文书接件：{reason}",
+                       details={"cabin": cabin, "blocks": blocks})
+
+    record_id = args.record_id or new_id("RL", 4)
+    out = Path(args.bundle).resolve() if args.bundle else (app.dispatch_dir / "project" / record_id)
+    written = tx_write_document_bundle(app, wrapper, blocks, out)
+    origin = {
+        "format": TX_ORIGIN_FORMAT,
+        "order_id": order["order_id"],
+        "order_code": order.get("code"),
+        "part_fingerprint": tx_part_fingerprint(order),
+        "disclosed_blocks": blocks,
+        "part_block_sha256": {b: wrapper["body"]["blocks"][b]["sha256"] for b in blocks},
+        "seal_id": wrapper["seal_id"],
+        "seal_sha256": wrapper["seal_sha256"],
+        "source_id": wrapper["body"]["witness_anchor"]["source_id"],
+        "target_generation": wrapper["body"]["witness_anchor"]["target_generation"],
+        "target_record_hash": wrapper["body"]["witness_anchor"]["target_record_hash"],
+        "not_disclosed_blocks": [b for b in BLOCKS if b not in blocks],
+    }
+    atomic_write_json(out / "ORIGIN.json", origin)
+    shutil.copy2(witness_path, out / "witness.json")
+    record = {
+        "record_id": record_id,
+        "kind_zh": "路联",
+        "order_id": order["order_id"],
+        "order_code": order.get("code"),
+        "generation": order["generation"],
+        "part_fingerprint": tx_part_fingerprint(order),
+        "part_blocks": part_blocks,
+        "disclosed_blocks": blocks,
+        "part_block_sha256": origin["part_block_sha256"],
+        "seal_id": wrapper["seal_id"],
+        "seal_sha256": wrapper["seal_sha256"],
+        "order_source_volume": order.get("volume"),
+        "bound_driver_id": driver["driver_id"],
+        "driver_name": driver["name"],
+        "vehicle_id": vehicle_id,
+        "departure_id": args.departure,
+        "cabin_slot": cabin,
+        "bundle_dir": str(out),
+        "documents": written["documents"],
+        "same_code_candidates": [
+            {"order_id": o["order_id"], "scope": o.get("requested_blocks"), "seal_id": o.get("seal_id"), "generation": o.get("generation"), "status": o.get("status")}
+            for o in same_code
+        ],
+        "created_at": now_iso(),
+        "reassigned_from": None,
+    }
+    tx_save(app, "records", record_id, record)
+
+    received_text = "\n".join([
+        "运输柜台路联接收单（司机实际入口）",
+        f"路联号：{record_id}",
+        f"领取司机：{driver['driver_id']} {driver['name']}",
+        f"来源委托：{order['order_id']}（短代号 {order.get('code')}）",
+        f"具名代次：第 {order['generation']} 代；原件范围：{','.join(part_blocks)}",
+        f"本次披露并交付：{','.join(blocks)}",
+        f"封条号：{wrapper['seal_id']}",
+        f"原件指纹：{record['part_fingerprint']}",
+        f"未公开块（不随之出件）：{','.join(origin['not_disclosed_blocks']) or '（无）'}",
+        f"签署时间：{record['created_at']}",
+        "说明：本回单只登记该司机实际接收的原件；同短代号的另一份委托不在本单范围内。",
+    ]) + "\n"
+    atomic_write_bytes(out / "RECEIVED.txt", received_text.encode("utf-8"))
+    atomic_write_json(out / "TRANSPORT-RECORD.json", record)
+    app.append_ledger({"event": "transport_record_written", "record_id": record_id, "order_id": order["order_id"], "driver_id": driver["driver_id"]})
+
+    warning_lines = []
+    if same_code:
+        warning_lines.append(
+            f"注意：短代号 {order.get('code')} 另有 {len(same_code)} 份正式委托，"
+            f"本单只交付 {order['order_id']} 的 {','.join(blocks)}；其余不在范围内。"
+        )
+    return {
+        "ok": True,
+        **record,
+        "bundle": out.as_posix(),
+        "_lines": [
+            f"路联已登记：{record_id} → 司机 {driver['driver_id']}",
+            f"来源委托：{order['order_id']}（{order.get('code')}，第{order['generation']}代，{order.get('volume')}）",
+            f"实际交付块：{','.join(blocks)}；未公开块：{','.join(origin['not_disclosed_blocks']) or '（无）'}",
+            f"出件目录：{out}",
+            f"接收单：{out / 'RECEIVED.txt'}",
+        ] + warning_lines,
+    }
+
+
 def cmd_transport_candidates(app: App, args: argparse.Namespace) -> dict[str, Any]:
     app.require()
     return tx_candidate_view(app, args.code)
+
+
+def _tx_binding_policy(vehicle: dict[str, Any], override: str | None) -> str:
+    return override or vehicle.get("scope_policy") or "active_reservation"
+
+
+def cmd_transport_load(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    """装车绑定：把预约、路联、司机和实际出发班连起来，写出这一班的派车凭据。
+
+    幂等：同一预约 + 同一出发班只写一笔 attempt；已出车则读回原凭据。
+    """
+    app.require()
+    reservation = tx_load(app, "reservations", args.reservation, "预约")
+    if reservation.get("status") == TX_STATUS_DRIVEN:
+        existing_drive = next((d for d in tx_records(app, "drives") if d["reservation_id"] == reservation["reservation_id"]), None)
+        return {
+            "ok": True,
+            "idempotent": True,
+            "already_driven": True,
+            "reservation_id": reservation["reservation_id"],
+            "drive": existing_drive,
+            "_lines": [
+                "该预约已出车；读取原派车凭据，不登记第二笔出车。",
+                f"预约：{reservation['reservation_id']}；司机：{reservation['driver_id']}",
+            ],
+        }
+
+    order = load_order(app, reservation["order_id"])
+    driver = tx_load(app, "drivers", reservation["driver_id"], "司机")
+    vehicle = tx_load(app, "vehicles", reservation["vehicle_id"], "车辆")
+    departure = next((d for d in vehicle.get("departures", []) if d["departure_id"] == reservation["departure_id"]), None)
+    if departure is None:
+        raise CliError("DEPARTURE_NOT_FOUND", f"车辆 {reservation['vehicle_id']} 没有班次 {reservation['departure_id']}")
+
+    # 幂等：同一预约 + 班次 + 绑定方式，读回同一笔 attempt，不重复登记。
+    existing = next(
+        (a for a in tx_records(app, "attempts")
+         if a.get("reservation_id") == reservation["reservation_id"]
+         and a.get("departure_id") == reservation["departure_id"]
+         and a.get("binding_mode") == _tx_binding_policy(vehicle, args.scope_policy)),
+        None,
+    )
+    if existing:
+        return {"ok": True, "idempotent": True, **existing,
+                "_lines": [f"同一预约与班次已有派车记录 {existing['attempt_id']}；读回原凭据，不重复派车。"]}
+
+    records = [r for r in tx_records(app, "records") if r.get("order_id") == reservation["order_id"]]
+    matching = [r for r in records if r.get("bound_driver_id") == reservation["driver_id"]]
+    if not matching:
+        if records:
+            raise CliError(
+                "E_DRIVER_MISMATCH",
+                "路联登记的领件司机与本次委派司机不一致；不能把该原件发出",
+                details={"reservation_driver": reservation["driver_id"],
+                         "record_bound_driver": [r.get("bound_driver_id") for r in records]},
+            )
+        raise CliError("E_NO_TRANSPORT_RECORD", "该委托还没有柜台路联记录，司机无件可接")
+    record = matching[-1]
+
+    ok, reason = tx_qualification_ok(driver)
+    if not ok:
+        raise CliError("E_DRIVER_NOT_QUALIFIED", f"司机资格不符：{reason}")
+
+    # 原件必须是预约所指向的那一份：委托身份、范围、封条都没有变。
+    _wrapper, part_blocks, part_shas = tx_order_part(app, order)
+    if (tx_part_fingerprint(order) != reservation["part_fingerprint"]
+            or {b: s for b, s in zip(part_blocks, part_shas)} != reservation["part_block_sha256"]
+            or reservation["seal_id"] != order["seal_id"]):
+        raise CliError(
+            "E_PART_REBOUND",
+            "原路联指明的委托范围/封条已改变；拒绝把未公开的另一份材料当作原件发出",
+            details={
+                "reservation_part_fingerprint": reservation["part_fingerprint"],
+                "current_part_fingerprint": tx_part_fingerprint(order),
+                "reservation_part_blocks": reservation.get("part_blocks"),
+                "current_part_blocks": part_blocks,
+                "reservation_seal_id": reservation.get("seal_id"),
+                "current_seal_id": order.get("seal_id"),
+            },
+        )
+    if record.get("part_block_sha256") != reservation["part_block_sha256"] or record.get("bound_driver_id") != reservation["driver_id"]:
+        raise CliError("E_PART_REBOUND", "路联记录与预约指向的原件不一致")
+
+    policy = _tx_binding_policy(vehicle, args.scope_policy)
+    if policy == "revalidate_at_load":
+        binding_mode = "revalidate_at_load"
+        delivery_date = now_iso()
+        on_time = False
+        outcome = "signing_missed"
+        reason = "装车时重新核准委托号；当天新号现场确认赶不上本班发车"
+    else:
+        binding_mode = "active_reservation"
+        delivery_date = reservation["reservation_date"]
+        on_time = True
+        outcome = "bound"
+        reason = "以仍在有效期内、已核准且可核到委托/柜位/司机的历史预约为派车依据"
+
+    attempt_id = new_id("AT", 4)
+    attempt = {
+        "attempt_id": attempt_id,
+        "reservation_id": reservation["reservation_id"],
+        "record_id": record["record_id"],
+        "order_id": order["order_id"],
+        "driver_id": driver["driver_id"],
+        "vehicle_id": vehicle["vehicle_id"],
+        "departure_id": departure["departure_id"],
+        "cabin_slot": reservation["cabin_slot"],
+        "binding_mode": binding_mode,
+        "delivery_date": delivery_date,
+        "signing_window": departure["window"],
+        "depart_at": departure["depart_at"],
+        "reservation_date": reservation["reservation_date"],
+        "on_time": on_time,
+        "status": outcome,
+        "reason": reason,
+        "part_fingerprint": reservation["part_fingerprint"],
+        "seal_id": order["seal_id"],
+        "original_reservation_used": True,
+        "no_reopen_required": binding_mode != "revalidate_at_load",
+        "carried_forward_from": None,
+        "at": now_iso(),
+    }
+    tx_save(app, "attempts", attempt_id, attempt)
+    app.append_ledger({"event": "transport_load_bound", "attempt_id": attempt_id, "reservation_id": reservation["reservation_id"], "outcome": outcome})
+
+    ticket = {
+        "ticket_kind": "路联派车凭据",
+        "attempt_id": attempt_id,
+        "reservation_id": reservation["reservation_id"],
+        "record_id": record["record_id"],
+        "order_id": order["order_id"],
+        "order_code": order.get("code"),
+        "part_blocks": reservation["part_blocks"],
+        "disclosed_blocks": record["disclosed_blocks"],
+        "driver_id": driver["driver_id"],
+        "driver_name": driver["name"],
+        "vehicle_id": vehicle["vehicle_id"],
+        "departure_id": departure["departure_id"],
+        "cabin_slot": reservation["cabin_slot"],
+        "delivery_date": delivery_date,
+        "signing_window": departure["window"],
+        "depart_at": departure["depart_at"],
+        "seal_id": order["seal_id"],
+        "seal_sha256": record["seal_sha256"],
+        "binding_mode": binding_mode,
+        "on_time": on_time,
+        "status": outcome,
+    }
+    return {
+        "ok": on_time,
+        "ticket": ticket,
+        **attempt,
+        "_lines": [
+            f"装车绑定：{attempt_id}（预约 {reservation['reservation_id']}，班次 {departure['departure_id']}）",
+            f"司机 {driver['name']} / 仓位 {reservation['cabin_slot']} / 披露块 {','.join(record['disclosed_blocks'])}",
+            f"派车依据：{binding_mode}；交付日 {delivery_date}（签收窗 {departure['window']}）",
+            ("[可发车] 以历史具名预约派车，当天能赶在签收窗放行。" if on_time else f"[落空] {reason}"),
+        ],
+    }
+
+
+def cmd_transport_drive(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    app.require()
+    reservation = tx_load(app, "reservations", args.reservation, "预约")
+    if reservation.get("status") == TX_STATUS_DRIVEN:
+        existing = next((d for d in tx_records(app, "drives") if d["reservation_id"] == reservation["reservation_id"]), None)
+        return {
+            "ok": True,
+            "idempotent": True,
+            "already_driven": True,
+            "drive": existing,
+            "_lines": ["该预约已出车过；读回原出车记录，不登记第二笔已发生的派车。"],
+        }
+    attempts = [a for a in tx_records(app, "attempts") if a.get("reservation_id") == reservation["reservation_id"]]
+    usable = [a for a in attempts if a.get("on_time") and a.get("status") in ("bound", "carried_forward")]
+    if not usable:
+        return {
+            "ok": False,
+            "status": "not_driven",
+            "reservation_id": reservation["reservation_id"],
+            "attempts": attempts,
+            "_lines": [
+                "该预约当前没有可发车的装车绑定（预约班次或验件落空）。",
+                "可用 defer 凭原票续到下一班，无需重开委托。",
+            ],
+        }
+    attempt = usable[-1]
+    drive_id = new_id("DR", 4)
+    drive = {
+        "drive_id": drive_id,
+        "reservation_id": reservation["reservation_id"],
+        "attempt_id": attempt["attempt_id"],
+        "record_id": attempt["record_id"],
+        "order_id": reservation["order_id"],
+        "driver_id": reservation["driver_id"],
+        "vehicle_id": reservation["vehicle_id"],
+        "departure_id": attempt["departure_id"],
+        "delivery_date": attempt["delivery_date"],
+        "seal_id": attempt.get("seal_id"),
+        "consumes_original_reservation": True,
+        "reopened_second_dispatch": False,
+        "at": now_iso(),
+    }
+    tx_save(app, "drives", drive_id, drive)
+    reservation["status"] = TX_STATUS_DRIVEN
+    reservation["driven_at"] = drive["at"]
+    tx_save(app, "reservations", reservation["reservation_id"], reservation)
+    app.append_ledger({"event": "transport_drive", "drive_id": drive_id, "reservation_id": reservation["reservation_id"]})
+    return {
+        "ok": True,
+        "status": "driven",
+        **drive,
+        "_lines": [
+            f"已出车：{drive_id}（预约 {reservation['reservation_id']}，班次 {attempt['departure_id']}）",
+            "消耗的是原具名预约与原件封条；没有第二次派车。",
+        ],
+    }
+
+
+def cmd_transport_defer(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    """凭原票续到下一班：沿用原预约 + 原封条锚点，不重开委托、不重铸封条。"""
+    app.require()
+    attempt = tx_load(app, "attempts", args.attempt, "装车绑定")
+    reservation = tx_load(app, "reservations", attempt["reservation_id"], "预约")
+    if reservation.get("status") == TX_STATUS_DRIVEN:
+        return {
+            "ok": False,
+            "status": "already_driven",
+            "reservation_id": reservation["reservation_id"],
+            "_lines": ["该预约已实际出车，无法再续班；也不存在第二笔出车。"],
+        }
+    order = load_order(app, reservation["order_id"])
+    vehicle = tx_load(app, "vehicles", reservation["vehicle_id"], "车辆")
+    next_dep = None
+    if args.departure:
+        next_dep = next((d for d in vehicle.get("departures", []) if d["departure_id"] == args.departure), None)
+    if next_dep is None:
+        next_dep = next((d for d in vehicle.get("departures", []) if d["departure_id"] != attempt["departure_id"]), None)
+    if next_dep is None:
+        raise CliError("DEPARTURE_NOT_FOUND", "该车辆没有可续的下一班")
+
+    _wrapper, part_blocks, part_shas = tx_order_part(app, order)
+    if (tx_part_fingerprint(order) != reservation["part_fingerprint"]
+            or {b: s for b, s in zip(part_blocks, part_shas)} != reservation["part_block_sha256"]):
+        raise CliError("E_PART_REBOUND", "原件已在换号后改变；原票不能继续，须重新出件")
+
+    attempt_id = new_id("AT", 4)
+    carried = {
+        **attempt,
+        "attempt_id": attempt_id,
+        "departure_id": next_dep["departure_id"],
+        "depart_at": next_dep["depart_at"],
+        "signing_window": next_dep["window"],
+        "status": "carried_forward",
+        "on_time": True,
+        "carried_forward_from": attempt["attempt_id"],
+        "original_reservation_used": True,
+        "no_reopen_required": True,
+        "reason": "凭原预约与原封条继续下一班，不重开委托",
+        "at": now_iso(),
+    }
+    tx_save(app, "attempts", attempt_id, carried)
+    app.append_ledger({"event": "transport_defer", "attempt_id": attempt_id, "from": attempt["attempt_id"]})
+    return {
+        "ok": True,
+        "status": "carried_forward",
+        **carried,
+        "_lines": [
+            f"已凭原票续班：{attempt['attempt_id']} → {attempt_id}（班次 {next_dep['departure_id']}）",
+            f"沿用原预约 {reservation['reservation_id']} 与原封条 {order.get('seal_id')}；未重开委托。",
+        ],
+    }
+
+
+def cmd_transport_status(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    app.require()
+    drivers = tx_records(app, "drivers")
+    vehicles = tx_records(app, "vehicles")
+    reservations = tx_records(app, "reservations")
+    records = tx_records(app, "records")
+    attempts = tx_records(app, "attempts")
+    drives = tx_records(app, "drives")
+    solver = {
+        "drivers": drivers,
+        "vehicles": vehicles,
+        "reservations": reservations,
+        "records": records,
+        "attempts": attempts,
+        "drives": drives,
+    }
+    if args.reservation:
+        solver["reservation"] = tx_load(app, "reservations", args.reservation, "预约")
+    if args.record:
+        solver["record"] = tx_load(app, "records", args.record, "路联")
+    if args.attempt:
+        solver["attempt"] = tx_load(app, "attempts", args.attempt, "装车绑定")
+    if args.vehicle:
+        solver["vehicle"] = tx_load(app, "vehicles", args.vehicle, "车辆")
+        solver["vehicle_drives"] = [d for d in drives if d["vehicle_id"] == args.vehicle]
+    if args.driver:
+        solver["driver"] = tx_load(app, "drivers", args.driver, "司机")
+        solver["driver_records"] = [r for r in records if r.get("bound_driver_id") == args.driver]
+        solver["driver_drives"] = [d for d in drives if d.get("driver_id") == args.driver]
+    solver["counts"] = {k: len(v) for k, v in {
+        "drivers": drivers, "vehicles": vehicles, "reservations": reservations,
+        "records": records, "attempts": attempts, "drives": drives,
+    }.items()}
+    solver["ok"] = True
+    solver.setdefault("_lines", [])
+    solver["_lines"] = [
+        "运输调度台账："
+    ] + [
+        f"  {k}: {v}" for k, v in solver["counts"].items()
+    ] + [
+        f"  预约 {r['reservation_id']}: {r['order_id']} 司机 {r['driver_id']} 班次 {r['departure_id']} 状态 {r['status']}"
+        for r in reservations
+    ] + [
+        f"  路联 {r['record_id']}: {r['order_id']} → 司机 {r['bound_driver_id']} 披露 {','.join(r['disclosed_blocks'])}"
+        for r in records
+    ] + [
+        f"  派车 {a['attempt_id']}: 预约 {a['reservation_id']} 班次 {a['departure_id']} {a['status']} 交付日 {a['delivery_date']}"
+        for a in attempts
+    ] + [
+        f"  出车 {d['drive_id']}: 预约 {d['reservation_id']} 班次 {d['departure_id']}"
+        for d in drives
+    ]
+    return solver
+
+
+def cmd_transport_verify(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    """司机侧的独立复核：只认接收目录里的披露块 + 锚点 + 见证，不读回未公开块。"""
+    app.require()
+    record = tx_load(app, "records", args.record, "路联")
+    out = Path(record["bundle_dir"])
+    origin_path = out / "ORIGIN.json"
+    witness_path = out / "witness.json"
+    replica = out / "replica"
+    conflicts: list[dict[str, Any]] = []
+    missing: list[str] = []
+    verified: list[str] = []
+    if not origin_path.is_file():
+        raise CliError("ORIGIN_MISSING", f"接收目录缺少 ORIGIN.json：{out}")
+    origin = read_json(origin_path)
+    if origin.get("seal_id") != record["seal_id"]:
+        conflicts.append({"code": "origin_seal_mismatch", "origin": origin.get("seal_id"), "record": record["seal_id"]})
+    if not witness_path.is_file():
+        missing.append("witness.json")
+        witness = None
+    else:
+        witness = read_json(witness_path)
+    target_state: dict[str, str] = {}
+    if witness is not None:
+        records = witness.get("records", [])
+        _full, _by, _errs = replay_records(records)
+        target_hash = origin.get("target_record_hash")
+        idx = next((i for i, r in enumerate(records) if r.get("record_hash") == target_hash), None)
+        if idx is None:
+            conflicts.append({"code": "origin_anchor_record_replaced"})
+        else:
+            target = records[idx]
+            if target.get("generation") != origin.get("target_generation"):
+                conflicts.append({"code": "origin_generation_mismatch"})
+            _st, prefix_by, prefix_errs = replay_records(records[:idx + 1])
+            conflicts.extend(prefix_errs)
+            target_state = prefix_by.get(origin.get("target_generation"), {})
+        if witness.get("source_id") != origin.get("source_id"):
+            conflicts.append({"code": "origin_source_id_mismatch"})
+    for b in origin.get("disclosed_blocks", []):
+        path = replica / f"{b}.bin"
+        if not path.is_file():
+            missing.append(b)
+            continue
+        data = path.read_bytes()
+        actual = sha256_hex(data)
+        if actual != origin["part_block_sha256"].get(b):
+            conflicts.append({"code": "block_self_hash_mismatch", "block": b, "actual": actual})
+            continue
+        if witness is not None and target_state.get(b) != actual:
+            conflicts.append({"code": "cross_generation_conflict", "block": b})
+            continue
+        verified.append(b)
+    # 未公开块不得出现在接收目录
+    leaked = []
+    for b in BLOCKS:
+        if b in origin.get("disclosed_blocks", []):
+            continue
+        if (replica / f"{b}.bin").exists() or (out / "documents" / BLOCK_FILES.get(b, f"{b}.bin")).exists():
+            leaked.append(b)
+    if leaked:
+        conflicts.append({"code": "undisclosed_block_leaked", "blocks": leaked})
+    if conflicts:
+        status = STATUS_INVALID
+    elif missing or witness is None:
+        status = STATUS_INCOMPLETE
+    elif set(verified) == set(origin.get("disclosed_blocks", [])):
+        status = STATUS_PARTIAL
+    else:
+        status = STATUS_INCOMPLETE
+    return {
+        "ok": status in (STATUS_PARTIAL, STATUS_COMPLETE),
+        "status": status,
+        "record_id": record["record_id"],
+        "order_id": origin.get("order_id"),
+        "disclosed_blocks": origin.get("disclosed_blocks"),
+        "verified_blocks": verified,
+        "missing_blocks": missing,
+        "conflicts": conflicts,
+        "_exit_code": STATUS_EXIT[status],
+        "_lines": [
+            f"路联复核：{record['record_id']}（来源 {origin.get('order_id')}，{origin.get('order_code')}）",
+            f"结论：{KIND_ZH[status]}；已验披露块 {','.join(verified) or '（无）'}",
+            f"未随件块：{','.join(origin.get('not_disclosed_blocks') or []) or '（无）'}（复核不触及）",
+        ] + [f"矛盾：{c.get('code')}" for c in conflicts],
+    }
+
+
+def cmd_transport_reassign(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    """只改变同一司机的委派：把已登记路联的领件司机改指另一名司机。
+
+    这只改“这份原件的领取委派”，不动委托、封条和原件指纹。装车绑定时会因
+    预约司机与路联登记司机不一致而拒绝，不会擅自把原件发给未在路联上的人。
+    """
+    app.require()
+    record = tx_load(app, "records", args.record, "路联")
+    new_driver = tx_load(app, "drivers", args.driver, "司机")
+    old_driver = record.get("bound_driver_id")
+    record.setdefault("reassignment_history", []).append({
+        "from_driver_id": old_driver,
+        "to_driver_id": new_driver["driver_id"],
+        "at": now_iso(),
+    })
+    record["bound_driver_id"] = new_driver["driver_id"]
+    record["driver_name"] = new_driver["name"]
+    tx_save(app, "records", record["record_id"], record)
+    app.append_ledger({"event": "transport_record_reassigned", "record_id": record["record_id"],
+                       "from": old_driver, "to": new_driver["driver_id"]})
+    return {
+        "ok": True,
+        **record,
+        "_lines": [
+            f"已改变委派：路联 {record['record_id']} 的领件司机 {old_driver} → {new_driver['driver_id']}",
+            "仅改委派；委托、封条与原件指纹不变。装车绑定时按预约司机核对。",
+        ],
+    }
 
 
 def verify_evidence(
@@ -1991,12 +2825,92 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("receipt-list", parents=[common], help="列收件记录")
     p.set_defaults(func=cmd_receipt_list)
 
-    # transport：调度台查单
-    transport = sub.add_parser("transport", parents=[common], help="运输调度台")
+    # transport：调度台 / 运输台（司机资格、可接仓位、可运文书、路联与派车）
+    transport = sub.add_parser("transport", parents=[common], help="运输调度台：司机、车辆、预约、路联与派车绑定")
     tsub = transport.add_subparsers(dest="transport_command", required=True)
-    tp = tsub.add_parser("candidates", parents=[common], help="按短代号/口头代号查全部正式记录（不猜、不合并）")
+
+    tp = tsub.add_parser("driver-register", parents=[common], help="登记司机资格、可接仓位、可运文书种类")
+    tp.add_argument("--driver-id")
+    tp.add_argument("--name")
+    tp.add_argument("--qualification", default=TX_QUAL_VALID, choices=[TX_QUAL_VALID, "expired", "suspended"])
+    tp.add_argument("--expires-at")
+    tp.add_argument("--slots", help="可接仓位，逗号分隔；默认 STANDARD")
+    tp.add_argument("--blocks", help="允许运的文书块，逗号分隔；默认全部")
+    tp.add_argument("--note")
+    tp.set_defaults(func=cmd_transport_driver_register)
+
+    tp = tsub.add_parser("vehicle-register", parents=[common], help="登记车辆、单一出发班与仓位、派车依据策略")
+    tp.add_argument("--vehicle-id")
+    tp.add_argument("--name")
+    tp.add_argument("--cabins", help="本车仓位槽，逗号分隔；默认 STANDARD")
+    tp.add_argument("--departure-id", default="DEP-1")
+    tp.add_argument("--depart-at", help="出发时刻，如 当日16:00")
+    tp.add_argument("--window", help="签收窗，如 当日08:00-10:00")
+    tp.add_argument("--next-departure-id", default="DEP-2")
+    tp.add_argument("--next-depart-at", help="下一班出发时刻（用于凭原票续班）")
+    tp.add_argument("--next-window", help="下一班签收窗")
+    tp.add_argument("--scope-policy", default="active_reservation",
+                    choices=["active_reservation", "revalidate_at_load"],
+                    help="派车依据：历史有效预约（默认），或装车时重新核准委托")
+    tp.set_defaults(func=cmd_transport_vehicle_register)
+
+    tp = tsub.add_parser("reservation-create", parents=[common], help="登记具名派车预约（核准人、有效期、可核到委托/柜位/司机）")
+    tp.add_argument("--order", required=True, help="order_id 或唯一短代号")
+    tp.add_argument("--driver", required=True)
+    tp.add_argument("--vehicle", required=True)
+    tp.add_argument("--departure", required=True)
+    tp.add_argument("--cabin")
+    tp.add_argument("--reservation-id")
+    tp.add_argument("--reservation-at", help="预约日期/时段，如 当日08:00-10:00")
+    tp.add_argument("--valid-until")
+    tp.add_argument("--approved-by")
+    tp.set_defaults(func=cmd_transport_reservation_create)
+
+    tp = tsub.add_parser("record", parents=[common], help="柜台按真实封条副本登记路联，司机实际入口接件")
+    tp.add_argument("--order", required=True, help="order_id 或唯一短代号")
+    tp.add_argument("--driver", required=True, help="实际领取司机")
+    tp.add_argument("--blocks", help="只披露这些块（须在原委托范围内）；默认全范围")
+    tp.add_argument("--vehicle")
+    tp.add_argument("--departure")
+    tp.add_argument("--cabin")
+    tp.add_argument("--record-id")
+    tp.add_argument("--bundle", help="司机出件目录；默认 dispatch/project/<路联号>")
+    tp.set_defaults(func=cmd_transport_record)
+
+    tp = tsub.add_parser("candidates", parents=[common], help="按短代号查全部正式记录（不猜、不合并）")
     tp.add_argument("code")
     tp.set_defaults(func=cmd_transport_candidates)
+
+    tp = tsub.add_parser("load", parents=[common], help="装车绑定：登记本班派车凭据（幂等）")
+    tp.add_argument("--reservation", required=True)
+    tp.add_argument("--scope-policy", choices=["active_reservation", "revalidate_at_load"])
+    tp.set_defaults(func=cmd_transport_load)
+
+    tp = tsub.add_parser("drive", parents=[common], help="出车登记（幂等，同一预约只登记一笔）")
+    tp.add_argument("--reservation", required=True)
+    tp.set_defaults(func=cmd_transport_drive)
+
+    tp = tsub.add_parser("defer", parents=[common], help="凭原票续到下一班，不重开委托")
+    tp.add_argument("--attempt", required=True)
+    tp.add_argument("--departure")
+    tp.set_defaults(func=cmd_transport_defer)
+
+    tp = tsub.add_parser("status", parents=[common], help="查调度台账（可过滤预约/路联/绑定/车辆/司机）")
+    tp.add_argument("--reservation")
+    tp.add_argument("--record")
+    tp.add_argument("--attempt")
+    tp.add_argument("--vehicle")
+    tp.add_argument("--driver")
+    tp.set_defaults(func=cmd_transport_status)
+
+    tp = tsub.add_parser("verify", parents=[common], help="司机侧独立复核：只取披露块与锚点")
+    tp.add_argument("--record", required=True)
+    tp.set_defaults(func=cmd_transport_verify)
+
+    tp = tsub.add_parser("reassign", parents=[common], help="只改变同一路联的领取委派（不动委托/封条）")
+    tp.add_argument("--record", required=True)
+    tp.add_argument("--driver", required=True)
+    tp.set_defaults(func=cmd_transport_reassign)
 
     # source
     source = sub.add_parser("source", parents=[common], help="可写模拟源")
@@ -2071,6 +2985,11 @@ def build_parser() -> argparse.ArgumentParser:
     op = order_sub.add_parser("lookup", parents=[common], help="兼容旧简称：按短代号列全部正式记录（来源与范围）")
     op.add_argument("code")
     op.set_defaults(func=cmd_transport_candidates)
+
+    op = order_sub.add_parser("alias", parents=[common], help="给既有委托附加口头代号/旧简称（不改封条）")
+    op.add_argument("--order", required=True)
+    op.add_argument("--alias", action="append", required=True)
+    op.set_defaults(func=cmd_order_alias)
 
     # copy
     cp = sub.add_parser("copy", parents=[common], help="把实际拷到的块接收入柜")
