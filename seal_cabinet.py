@@ -600,6 +600,7 @@ def submit_order(
     volume: str | None = None,
     predecessor: str | None = None,
     note: str | None = None,
+    aliases: list[str] | None = None,
 ) -> dict[str, Any]:
     app.require()
     if not blocks:
@@ -611,6 +612,7 @@ def submit_order(
     order = {
         "order_id": order_id,
         "code": code or f"DA-G{generation}-{secrets.token_hex(2).upper()}",
+        "aliases": aliases or [],
         "volume": volume or f"第 {generation} 代保全委托",
         "generation": generation,
         "requested_blocks": blocks,
@@ -634,7 +636,7 @@ def submit_order(
         "promised_kind": order["promised_kind"],
         "_lines": [
             f"新委托单：{order_id}",
-            f"档案代号：{order['code']}",
+            f"档案代号：{order['code']}" + (f"；口头代号：{', '.join(order['aliases'])}" if order["aliases"] else ""),
             f"具名版本：第 {generation} 代",
             f"委托范围：{'全部四块（完整时点副本）' if all_blocks else '仅 ' + ','.join(blocks) + '（限定范围片段）'}",
         ],
@@ -1231,7 +1233,8 @@ def cmd_order_submit(app: App, args: argparse.Namespace) -> dict[str, Any]:
     blocks = normalize_blocks(args.blocks or [])
     if args.all:
         blocks = list(BLOCKS)
-    return submit_order(app, args.generation, blocks, args.code, args.volume, args.predecessor, args.note)
+    aliases = [a.strip() for a in (args.alias or []) if a.strip()]
+    return submit_order(app, args.generation, blocks, args.code, args.volume, args.predecessor, args.note, aliases)
 
 
 def cmd_order_list(app: App, args: argparse.Namespace) -> dict[str, Any]:
@@ -1438,6 +1441,87 @@ def cmd_receipt_list(app: App, args: argparse.Namespace) -> dict[str, Any]:
         r = read_json(p)
         receipts.append({k: r.get(k) for k in ["receipt_id", "to", "recipient", "seal_id", "code", "promised_kind", "promised_blocks"]})
     return {"receipts": receipts, "_lines": [f"{r['receipt_id']}  {r['recipient']}  {r['seal_id']}  {KIND_ZH.get(r['promised_kind'], r['promised_kind'])}" for r in receipts] or ["（无收件记录）"]}
+
+
+# ---------------------------------------------------------------------------
+# 兼容旧简称的查单：短代号/口头代号 → 全部正式委托（含 order_id、来源、范围）。
+# ---------------------------------------------------------------------------
+
+def tx_lookup_orders(app: App, ref: str) -> list[dict[str, Any]]:
+    """按 order_id 精确命中优先；否则按短代号（code）收集全部正式记录。"""
+    ref = (ref or "").strip()
+    exact = order_path(app, ref)
+    if exact.is_file():
+        return [read_json(exact)]
+    key = ref.upper()
+    found: list[dict[str, Any]] = []
+    for p in sorted(app.orders_dir.glob("*.json")):
+        o = read_json(p)
+        if (o.get("code") or "").upper() == key or (o.get("order_id") or "").upper() == key:
+            found.append(o)
+            continue
+        if any((a or "").upper() == key for a in (o.get("aliases") or [])):
+            found.append(o)
+    return found
+
+
+def tx_one_order(app: App, ref: str) -> dict[str, Any]:
+    found = tx_lookup_orders(app, ref)
+    if not found:
+        raise CliError("ORDER_NOT_FOUND", f"找不到委托 {ref}")
+    if len(found) > 1:
+        raise CliError(
+            "ORDER_CODE_AMBIGUOUS",
+            f"短代号 {ref} 对应 {len(found)} 份正式委托；请改用 order_id 明确指定",
+            details={"candidates": [
+                {"order_id": o["order_id"], "code": o.get("code"), "generation": o.get("generation"),
+                 "scope": o.get("requested_blocks"), "seal_id": o.get("seal_id"), "status": o.get("status")}
+                for o in found
+            ]},
+        )
+    return found[0]
+
+
+def tx_candidate_view(app: App, code: str) -> dict[str, Any]:
+    matches = tx_lookup_orders(app, code)
+    if not matches:
+        raise CliError("ORDER_NOT_FOUND", f"短代号 {code} 没有任何正式委托")
+    items = [
+        {
+            "order_id": o["order_id"],
+            "code": o.get("code"),
+            "aliases": o.get("aliases") or [],
+            "generation": o.get("generation"),
+            "source_volume": o.get("volume"),
+            "scope": o.get("requested_blocks"),
+            "promised_kind": o.get("promised_kind"),
+            "status": o.get("status"),
+            "seal_id": o.get("seal_id"),
+            "created_at": o.get("created_at"),
+        }
+        for o in matches
+    ]
+    return {
+        "ok": True,
+        "ambiguous": len(items) > 1,
+        "code": code,
+        "match_count": len(items),
+        "candidates": items,
+        "_lines": [
+            f"短代号 {code} 命中 {len(items)} 份正式委托："
+        ] + [
+            f"  {it['order_id']}  第{it['generation']}代  来源={it.get('source_volume') or '—'}  "
+            f"范围={','.join(it['scope'] or [])}  {it['status']}  seal={it.get('seal_id') or '—'}"
+            for it in items
+        ] + [
+            "同简称不等于同一份原件：封条与 order_id 才能区分来源和范围。",
+        ],
+    }
+
+
+def cmd_transport_candidates(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    app.require()
+    return tx_candidate_view(app, args.code)
 
 
 def verify_evidence(
@@ -1907,6 +1991,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("receipt-list", parents=[common], help="列收件记录")
     p.set_defaults(func=cmd_receipt_list)
 
+    # transport：调度台查单
+    transport = sub.add_parser("transport", parents=[common], help="运输调度台")
+    tsub = transport.add_subparsers(dest="transport_command", required=True)
+    tp = tsub.add_parser("candidates", parents=[common], help="按短代号/口头代号查全部正式记录（不猜、不合并）")
+    tp.add_argument("code")
+    tp.set_defaults(func=cmd_transport_candidates)
+
     # source
     source = sub.add_parser("source", parents=[common], help="可写模拟源")
     source_sub = source.add_subparsers(dest="source_command", required=True)
@@ -1964,6 +2055,7 @@ def build_parser() -> argparse.ArgumentParser:
     op.add_argument("--blocks", action="append", help="A,B,C,D；可重复")
     op.add_argument("--all", action="store_true")
     op.add_argument("--code")
+    op.add_argument("--alias", action="append", help="口头代号/旧简称，可重复；查单时与 code 一并匹配")
     op.add_argument("--volume")
     op.add_argument("--predecessor")
     op.add_argument("--note")
@@ -1975,6 +2067,10 @@ def build_parser() -> argparse.ArgumentParser:
     op = order_sub.add_parser("show", parents=[common])
     op.add_argument("order_id")
     op.set_defaults(func=cmd_order_show)
+
+    op = order_sub.add_parser("lookup", parents=[common], help="兼容旧简称：按短代号列全部正式记录（来源与范围）")
+    op.add_argument("code")
+    op.set_defaults(func=cmd_transport_candidates)
 
     # copy
     cp = sub.add_parser("copy", parents=[common], help="把实际拷到的块接收入柜")
